@@ -1,0 +1,20 @@
+# Rust build output
+/target/
+
+# Runtime files (written next to the exe)
+config.json
+guard.log
+api.txt
+stderr.txt
+
+# Harness / scratch artifacts
+.conversation.json
+argus_cargo.txt
+tmp_check.js
+tmp_check_app.js
+
+# Stale artifacts from an earlier PowerShell-based version of the tool
+src/ChromiumMemGuard.ps1
+src/GuardCore.ps1
+src/config.json
+src/README.md

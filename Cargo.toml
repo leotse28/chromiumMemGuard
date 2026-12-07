@@ -1,0 +1,28 @@
+[package]
+name = "chromium-mem-guard"
+version = "0.2.0"
+edition = "2021"
+description = "Lower the working-set memory of idle Chromium-based browser processes"
+license = "MIT"
+
+[[bin]]
+name = "chromium-mem-guard"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+http = "1"
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+wry = { version = "0.58", default-features = false }
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

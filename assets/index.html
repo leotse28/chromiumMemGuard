@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>ChromiumMemGuard</title>
+<style>__STYLE__</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <h1>ChromiumMemGuard</h1>
+    <span class="ver" id="ver">v0</span>
+  </div>
+  <div class="pills">
+    <span class="pill" id="pill-daemon"></span>
+    <span class="pill" id="pill-freed"></span>
+  </div>
+</header>
+
+<section class="cards">
+  <div class="card"><div class="k" data-i18n="cardProcs">Browser processes</div><div class="v" id="c-procs">–</div></div>
+  <div class="card"><div class="k" data-i18n="cardWs">Working set</div><div class="v" id="c-ws">–</div></div>
+  <div class="card"><div class="k" data-i18n="cardPriv">Private bytes</div><div class="v" id="c-priv">–</div></div>
+  <div class="card accent"><div class="k" data-i18n="cardFreed">Freed this session</div><div class="v" id="c-freed">–</div></div>
+</section>
+
+<section class="toolbar">
+  <button id="b-scan" data-i18n="btnScan">Scan</button>
+  <button id="b-trim" class="primary" data-i18n="btnTrim">Trim idle</button>
+  <button id="b-daemon"></button>
+  <button id="b-settings" data-i18n="btnSettings">Settings</button>
+  <span class="spacer"></span>
+  <span class="hint" id="hint"></span>
+</section>
+
+<section class="chart-wrap">
+  <canvas id="chart" height="110"></canvas>
+</section>
+
+<section class="table-wrap">
+  <table id="tbl">
+    <thead>
+      <tr>
+        <th class="sortable" data-sort="name" data-i18n="thProcess">Process</th>
+        <th class="sortable" data-sort="pid" data-i18n="thPid">PID</th>
+        <th class="sortable num" data-sort="workingSetMb" data-i18n="thWs">Working set</th>
+        <th class="sortable num" data-sort="privateMb" data-i18n="thPrivate">Private</th>
+        <th class="num" data-sort="peakMb" data-i18n="thPeak">Peak</th>
+        <th class="num" data-sort="threads" data-i18n="thThreads">Threads</th>
+        <th data-i18n="thState">State</th>
+        <th class="act"></th>
+      </tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+</section>
+
+<section class="log-wrap">
+  <div class="log-head"><span data-i18n="logTitle">Log</span> <span class="spacer"></span><button id="b-clear" class="ghost" data-i18n="btnClear">Clear</button></div>
+  <div class="log" id="log"></div>
+</section>
+
+<aside class="drawer" id="drawer" hidden>
+  <div class="drawer-head">
+    <h2 data-i18n="settingsTitle">Settings</h2>
+    <button id="b-close" class="ghost drawer-x" aria-label="Close">×</button>
+  </div>
+  <label><span data-i18n="lblLang">Language / 语言</span>
+    <select id="s-lang">
+      <option value="zh">中文</option>
+      <option value="en">English</option>
+    </select>
+  </label>
+  <label><span data-i18n="lblMin">Minimum memory (MB)</span>
+    <input id="s-min" type="number" min="0" step="1">
+    <span class="hint-text" data-i18n="hintMin">hint</span>
+  </label>
+  <label><span data-i18n="lblTarget">Target memory (MB)</span>
+    <input id="s-target" type="number" min="0" step="1">
+    <span class="hint-text" data-i18n="hintTarget">hint</span>
+  </label>
+  <label><span data-i18n="lblInterval">Scan interval (seconds)</span>
+    <input id="s-interval" type="number" min="5" step="1">
+    <span class="hint-text" data-i18n="hintInterval">hint</span>
+  </label>
+  <label class="chk"><input id="s-fg" type="checkbox"> <span data-i18n="lblProtectFg">Protect foreground process</span></label>
+  <label class="chk"><input id="s-allowfg" type="checkbox"> <span data-i18n="lblAllowFg">Allow trimming foreground</span></label>
+  <div class="row">
+    <button id="b-save" class="primary" data-i18n="btnSave">Save</button>
+    <button id="b-cancel" class="ghost" data-i18n="btnCancel">Cancel</button>
+  </div>
+  <p class="note" id="cfg-path"></p>
+</aside>
+
+<div class="toast" id="toast" hidden></div>
+
+<script>__APP_JS__</script>
+</body>
+</html>
