@@ -15,7 +15,9 @@
     sortDir: -1,
     logLines: [],
     lang: "zh",
-    langApplied: false
+    langApplied: false,
+    busy: false,
+    lastReportAt: null
   };
 
   // ---- i18n -----------------------------------------------------------
@@ -32,12 +34,12 @@
       autoTrimOn: "自动回收已开启", autoTrimOff: "自动回收已关闭",
       freed: "已释放 {mb} MB",
       daemonOn: "停止自动回收", daemonOff: "开启自动回收",
-      stateTrimmed: "已回收 {mb} MB", stateForeground: "前台", stateCandidate: "空闲 • 可回收", stateBelow: "低于下限",
+      stateTrimmed: "已回收 {mb} MB", stateForeground: "前台", stateProtected: "受保护", stateCandidate: "空闲 • 可回收", stateBelow: "低于下限",
       btnRowTrim: "回收",
       chartCollecting: "正在收集历史数据…",
       hintIdle: "空闲", hintWorking: "处理中…", hintScanning: "扫描中…", hintTrimming: "回收中…",
-      hintMin: "低于此值的进程不回收。调大更激进，调小更保守。默认 64 MB。",
-      hintTarget: "回收后把进程压到这么小。默认 16 MB。",
+      hintMin: "低于此值的进程不回收。调小更激进，调大更保守。默认 64 MB。",
+      hintTarget: "回收的软目标（MB）；实际释放量由系统决定，不保证压到该值。默认 16 MB。",
       hintInterval: "自动回收多久扫描一次。默认 30 秒。",
       toastFreed: "已释放 {mb} MB，共 {n} 个进程", toastNothing: "无需回收（均低于下限）",
       toastPidFreed: "进程 {pid}：已释放 {mb} MB", toastPidNone: "进程 {pid}：无可释放页面",
@@ -55,12 +57,12 @@
       autoTrimOn: "auto-trim on", autoTrimOff: "auto-trim off",
       freed: "freed {mb} MB",
       daemonOn: "Stop auto-trim", daemonOff: "Start auto-trim",
-      stateTrimmed: "trimmed {mb} MB", stateForeground: "foreground", stateCandidate: "idle • candidate", stateBelow: "below minimum",
+      stateTrimmed: "trimmed {mb} MB", stateForeground: "foreground", stateProtected: "protected", stateCandidate: "idle • candidate", stateBelow: "below minimum",
       btnRowTrim: "Trim",
       chartCollecting: "collecting history…",
       hintIdle: "idle", hintWorking: "working…", hintScanning: "scanning…", hintTrimming: "trimming…",
-      hintMin: "Processes below this are left alone. Higher = more aggressive. Default 64 MB.",
-      hintTarget: "Reduce each trimmed process to this size. Default 16 MB.",
+      hintMin: "Processes below this are left alone. Lower = more aggressive. Default 64 MB.",
+      hintTarget: "Soft goal after trimming (MB); the OS decides how much can be evicted. Default 16 MB.",
       hintInterval: "How often auto-trim scans. Default 30 s.",
       toastFreed: "freed {mb} MB across {n} process(es)", toastNothing: "nothing to trim (all below minimum)",
       toastPidFreed: "pid {pid}: freed {mb} MB", toastPidNone: "pid {pid}: no pages to release",
@@ -189,6 +191,7 @@
   function stateBadge(row) {
     if (row.trimmedMb) { return '<span class="state trim">' + t("stateTrimmed", { mb: row.trimmedMb.toFixed(1) }) + "</span>"; }
     if (row.foreground) { return '<span class="state fg">' + t("stateForeground") + "</span>"; }
+    if (row.protected) { return '<span class="state fg">' + t("stateProtected") + "</span>"; }
     if (row.eligible) { return '<span class="state elig">' + t("stateCandidate") + "</span>"; }
     return '<span class="state">' + t("stateBelow") + "</span>";
   }
@@ -223,7 +226,7 @@
         "<td class=\"num\">" + p.threads + "</td>" +
         "<td>" + stateBadge(p) + "</td>" +
         '<td class="act"><button data-pid="' + p.pid + '" ' +
-          (p.foreground || !p.eligible ? "disabled" : "") + ">" + t("btnRowTrim") + "</button></td>" +
+          (state.busy || p.foreground || p.protected || !p.eligible ? "disabled" : "") + ">" + t("btnRowTrim") + "</button></td>" +
         "</tr>";
     }
     tbody.innerHTML = html;
@@ -307,20 +310,32 @@
   }
 
   function applyReport(r) {
+    if (!r) { return; }
+    // `at` is only second-resolution; a scan and a trim in the same second
+    // would otherwise be treated as the same report and skip the table update.
+    var same = state.report && state.report.seq !== undefined && state.report.seq === r.seq;
     state.report = r;
-    state.history.push(r.totalWorkingSetMb);
-    if (state.history.length > 120) { state.history.shift(); }
+    if (!same) {
+      state.history.push(r.totalWorkingSetMb);
+      if (state.history.length > 120) { state.history.shift(); }
+      state.lastReportAt = r.at;
+    }
     renderCards();
-    renderTable();
-    renderChart();
+    if (!same) {
+      renderTable();
+      renderChart();
+    }
   }
 
   // ---- actions ----------------------------------------------------------
 
   function setBusy(busy) {
+    state.busy = busy;
     $("b-scan").disabled = busy;
     $("b-trim").disabled = busy;
+    $("b-daemon").disabled = busy;
     $("hint").textContent = busy ? t("hintWorking") : t("hintIdle");
+    renderTable();
   }
 
   function refreshStatus() {
@@ -354,7 +369,7 @@
   function doTrimIdle() {
     setBusy(true);
     $("hint").textContent = t("hintTrimming");
-    return api("trim", { dry_run: false }).then(function (r) {
+    return api("trim", { all: true }).then(function (r) {
       applyReport(r);
       refreshLog();
       if (r.freedMb > 0) { toast(t("toastFreed", { mb: r.freedMb.toFixed(1), n: r.trimmedCount })); }
@@ -365,13 +380,15 @@
   }
 
   function doTrimOne(pid) {
+    setBusy(true);
     return api("trim", { pids: [pid] }).then(function (r) {
       applyReport(r);
       refreshLog();
       refreshStatus();
       if (r.freedMb > 0) { toast(t("toastPidFreed", { pid: pid, mb: r.freedMb.toFixed(1) })); }
       else { toast(t("toastPidNone", { pid: pid })); }
-    }).catch(function (e) { toast(e.message, true); });
+    }).catch(function (e) { toast(e.message, true); })
+      .then(function () { setBusy(false); });
   }
 
   function toggleDaemon() {
@@ -388,11 +405,11 @@
 
   function openDrawer() {
     var cfg = state.config || {};
-    $("s-min").value = cfg.minWorkingSetMb;
-    $("s-target").value = cfg.targetWorkingSetMb;
-    $("s-interval").value = cfg.intervalSecs;
+    $("s-min").value = cfg.minWorkingSetMb || 64;
+    $("s-target").value = cfg.targetWorkingSetMb || 16;
+    $("s-interval").value = cfg.intervalSecs || 30;
     $("s-lang").value = cfg.language || "zh";
-    $("s-fg").checked = !!cfg.protectForeground;
+    $("s-fg").checked = cfg.protectForeground !== false;
     $("s-allowfg").checked = !!cfg.allowForeground;
     $("cfg-path").textContent = "";
     $("drawer").hidden = false;
@@ -400,8 +417,8 @@
 
   function collectDrawer() {
     return {
-      minWorkingSetMb: Math.max(0, parseInt($("s-min").value, 10) || 0),
-      targetWorkingSetMb: Math.max(0, parseInt($("s-target").value, 10) || 0),
+      minWorkingSetMb: Math.max(1, parseInt($("s-min").value, 10) || 64),
+      targetWorkingSetMb: Math.max(1, parseInt($("s-target").value, 10) || 16),
       intervalSecs: Math.max(5, parseInt($("s-interval").value, 10) || 30),
       protectForeground: $("s-fg").checked,
       allowForeground: $("s-allowfg").checked,
@@ -412,10 +429,10 @@
   function saveDrawer() {
     var cfg = collectDrawer();
     return api("save_config", cfg).then(function (r) {
-      state.config = cfg;
-      applyLanguage(cfg.language);
       $("cfg-path").textContent = t("savedTo", { path: r.path });
-      renderCards();
+      applyLanguage(cfg.language);
+      return refreshStatus();
+    }).then(function () {
       toast(t("toastSaved"));
     }).catch(function (e) { toast(e.message, true); });
   }
@@ -511,7 +528,7 @@
       return refreshStatus();
     }).then(function () {
       // Populate the process table with a read-only scan (never trims on launch).
-      return api("trim", { dry_run: true });
+      return api("scan");
     }).then(function (r) {
       applyReport(r);
       renderCards();

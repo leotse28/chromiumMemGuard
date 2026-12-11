@@ -15,10 +15,15 @@ pub type Bool = i32;
 extern "system" {
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
     fn CloseHandle(h_object: Handle) -> Bool;
-    fn SetProcessWorkingSetSize(h_process: Handle, minimum_working_set_size: usize, maximum_working_set_size: usize) -> Bool;
+    fn SetProcessWorkingSetSize(
+        h_process: Handle,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+    ) -> Bool;
     fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
     fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
     fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
+    fn GetLastError() -> u32;
 }
 
 // ---------- user32 -------------------------------------------------------
@@ -33,7 +38,11 @@ extern "system" {
 
 #[link(name = "psapi")]
 extern "system" {
-    fn GetProcessMemoryInfo(h_process: Handle, ppsmem_counter: *mut ProcessMemoryCounters, cb: u32) -> Bool;
+    fn GetProcessMemoryInfo(
+        h_process: Handle,
+        ppsmem_counter: *mut ProcessMemoryCounters,
+        cb: u32,
+    ) -> Bool;
     fn EmptyWorkingSet(h_process: Handle) -> Bool;
 }
 
@@ -63,7 +72,10 @@ pub struct ProcessMemoryCounters {
 
 impl ProcessMemoryCounters {
     fn new() -> Self {
-        Self { cb: size_of::<Self>() as u32, ..Default::default() }
+        Self {
+            cb: size_of::<Self>() as u32,
+            ..Default::default()
+        }
     }
 }
 
@@ -83,6 +95,23 @@ struct ProcessEntry32W {
     sz_exe_file: [u16; 260],
 }
 
+impl ProcessEntry32W {
+    fn new() -> Self {
+        Self {
+            dw_size: size_of::<Self>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        }
+    }
+}
+
 // ---------- public process type ------------------------------------------
 
 pub struct BrowserProcess {
@@ -100,7 +129,7 @@ pub struct BrowserProcess {
 impl Drop for BrowserProcess {
     fn drop(&mut self) {
         unsafe {
-            if !self.handle.is_null() && self.handle != Handle::default() {
+            if !self.handle.is_null() {
                 CloseHandle(self.handle);
             }
         }
@@ -115,20 +144,44 @@ impl BrowserProcess {
 
 // ---------- process name matching -----------------------------------------
 
+/// Executable stems (lowercase, without ".exe") treated as browsers.
+///
+/// Kept deliberately specific: a short stem such as "uc" would match
+/// unrelated programs. Yandex Browser installs vary between `yandex.exe` and
+/// `browser.exe`; only the former is listed because `browser.exe` is too
+/// generic to match safely.
 pub const BROWSER_STEMS: &[&str] = &[
-    "chrome", "msedge", "brave", "chromium", "opera", "vivaldi", "arc",
-    "yandex", "uc", "qqbrowser", "sogou", "baidubrowser", "thorium",
-    "waterfox", "folks",
+    "chrome",
+    "msedge",
+    "brave",
+    "chromium",
+    "opera",
+    "vivaldi",
+    "arc",
+    "yandex",
+    "yandexbrowser",
+    "ucbrowser",
+    "qqbrowser",
+    "sogouexplorer",
+    "baidubrowser",
+    "360se",
+    "360chrome",
+    "thorium",
+    "waterfox",
+    "folks",
 ];
 
 fn is_browser(name_lower_noext: &str) -> bool {
-    BROWSER_STEMS.iter().any(|b| name_lower_noext == *b)
+    BROWSER_STEMS.contains(&name_lower_noext)
 }
 
 /// Lowercase a name and trim a trailing ".exe" (case-insensitive).
 fn normalize_exe_name(raw: &str) -> String {
     let lower = raw.to_lowercase();
-    lower.strip_suffix(".exe").map(|s| s.to_string()).unwrap_or(lower)
+    lower
+        .strip_suffix(".exe")
+        .map(|s| s.to_string())
+        .unwrap_or(lower)
 }
 
 fn name_from_entry(entry: &ProcessEntry32W) -> String {
@@ -147,31 +200,28 @@ pub fn foreground_pid() -> Option<u32> {
         }
         let mut pid: u32 = 0;
         let _ = GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 { None } else { Some(pid) }
+        if pid == 0 {
+            None
+        } else {
+            Some(pid)
+        }
     }
 }
 
 // ---------- enumeration ---------------------------------------------------
 
+fn invalid_handle(h: Handle) -> bool {
+    h.is_null() || h as isize == -1
+}
+
 pub fn enumerate_browsers() -> Vec<BrowserProcess> {
     let mut result = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap.is_null() || snap == Handle::default() {
+        if invalid_handle(snap) {
             return result;
         }
-        let mut entry = ProcessEntry32W {
-            dw_size: size_of::<ProcessEntry32W>() as u32,
-            cnt_usage: 0,
-            th32_process_id: 0,
-            th32_default_heap_id: 0,
-            th32_module_id: 0,
-            cnt_threads: 0,
-            th32_parent_process_id: 0,
-            pc_pri_class_base: 0,
-            dw_flags: 0,
-            sz_exe_file: [0; 260],
-        };
+        let mut entry = ProcessEntry32W::new();
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
                 let raw_name = name_from_entry(&entry);
@@ -183,7 +233,7 @@ pub fn enumerate_browsers() -> Vec<BrowserProcess> {
                         0,
                         pid,
                     );
-                    if !handle.is_null() && handle != Handle::default() {
+                    if !invalid_handle(handle) {
                         let mut counters = ProcessMemoryCounters::new();
                         let ok = GetProcessMemoryInfo(handle, &mut counters, counters.cb) != 0;
                         let (ws, privb, peak) = if ok {
@@ -216,6 +266,31 @@ pub fn enumerate_browsers() -> Vec<BrowserProcess> {
     result
 }
 
+/// Direct children of `parent` (used to protect Chromium renderer processes,
+/// which are separate PIDs from the foreground browser window owner).
+pub fn child_pids(parent: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if invalid_handle(snap) {
+            return out;
+        }
+        let mut entry = ProcessEntry32W::new();
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32_parent_process_id == parent {
+                    out.push(entry.th32_process_id);
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
 // ---------- measurement / trimming ----------------------------------------
 
 /// Current working set of an already-open process handle, in bytes.
@@ -236,25 +311,56 @@ pub fn measure(handle: Handle) -> usize {
     measure_opt(handle).unwrap_or(0)
 }
 
-/// Lower a process working set toward target_mb and discard reclaimed pages.
-/// Returns the number of bytes actually released.
-pub fn trim_process(entry: &BrowserProcess, target_mb: u64) -> usize {
-    let target = (target_mb as usize) * 1024 * 1024;
+/// Outcome of one trim attempt.
+pub struct TrimResult {
+    pub before: usize,
+    /// `None` when the post-trim measurement failed (process exited or the
+    /// handle lost access); callers must not read that as "all freed".
+    pub after: Option<usize>,
+    pub released: usize,
+    /// Last Win32 error when both trim calls failed.
+    pub error: Option<u32>,
+}
+
+/// Ask the OS to evict as many pages as possible from `entry`.
+///
+/// `SetProcessWorkingSetSize(h, (SIZE_T)-1, (SIZE_T)-1)` is the documented
+/// "trim now" form; the old `(target, MAX)` form set a *minimum* working set,
+/// which is not the same as an upper bound (P-26).
+pub fn trim_process(entry: &BrowserProcess) -> TrimResult {
     let before = measure(entry.handle);
+    let mut error = None;
     unsafe {
-        let _ = SetProcessWorkingSetSize(entry.handle, target, usize::MAX);
-        let _ = EmptyWorkingSet(entry.handle);
+        let ok_set = SetProcessWorkingSetSize(entry.handle, usize::MAX, usize::MAX);
+        let err_set = if ok_set == 0 {
+            Some(GetLastError())
+        } else {
+            None
+        };
+        let ok_empty = EmptyWorkingSet(entry.handle);
+        let err_empty = if ok_empty == 0 {
+            Some(GetLastError())
+        } else {
+            None
+        };
+        if ok_set == 0 && ok_empty == 0 {
+            error = err_empty.or(err_set);
+        }
     }
-    // A failed post-trim measurement must not be read as "everything freed".
-    let after = match measure_opt(entry.handle) {
-        Some(v) => v,
-        None => return 0,
+    let after = measure_opt(entry.handle);
+    let released = match after {
+        Some(a) => before.saturating_sub(a),
+        None => 0,
     };
-    let released = before.saturating_sub(after);
     if released > 0 {
         BYTES_FREED.fetch_add(released as u64, Ordering::Relaxed);
     }
-    released
+    TrimResult {
+        before,
+        after,
+        released,
+        error,
+    }
 }
 
 /// Bytes freed across the whole session.
@@ -262,4 +368,26 @@ pub static BYTES_FREED: AtomicU64 = AtomicU64::new(0);
 
 pub fn freed_bytes() -> u64 {
     BYTES_FREED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_exe_names() {
+        assert_eq!(normalize_exe_name("Chrome.EXE"), "chrome");
+        assert_eq!(normalize_exe_name("msedge.exe"), "msedge");
+        assert_eq!(normalize_exe_name("notepad"), "notepad");
+    }
+
+    #[test]
+    fn matches_known_browsers() {
+        assert!(is_browser("chrome"));
+        assert!(is_browser("msedge"));
+        assert!(is_browser("ucbrowser"));
+        assert!(is_browser("sogouexplorer"));
+        assert!(!is_browser("uc"));
+        assert!(!is_browser("notepad"));
+    }
 }

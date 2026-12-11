@@ -4,10 +4,11 @@
 // into the page (IPC responses and daemon ticks).
 
 use crate::api;
-use crate::tray;
 use crate::config::Config;
 use crate::ipc::{self, AppState, Pending};
 use crate::logger::Logger;
+use crate::tray;
+use crate::util;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,10 +19,6 @@ use tao::platform::windows::WindowExtWindows;
 use tao::window::{Icon, WindowBuilder};
 use wry::WebViewBuilder;
 
-/// Everything the event loop can be woken up by.
-///
-/// tray-icon 0.19 has no tao integration, so its events are forwarded here
-/// through the proxy instead of arriving as native loop events.
 /// True while the close-button confirm dialog is up, so a second X click
 /// cannot open a second dialog (and a second thread) on top of it.
 static CLOSE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
@@ -43,7 +40,6 @@ fn build_html() -> String {
     html.replace("__STYLE__", css).replace("__APP_JS__", js)
 }
 
-/// A 32x32 app icon drawn in code: blue rounded tile with three white bars.
 /// Generate the app's icon as 32-bit RGBA (top-down). Shared by the window
 /// icon and the tray icon so they are pixel-identical: a blue rounded square
 /// with three white bars (a memory-chart motif).
@@ -110,24 +106,23 @@ pub fn run(cfg: Config, logger: Arc<Logger>, selftest: bool, api_port: u16) {
     let proxy = event_loop.create_proxy();
     // tao's ControlFlow::WaitUntil does not reliably wake this Windows build
     // (the loop parks after the startup burst and no timer fires), so drive the
-    // loop from a timer thread that posts a user event every 500ms. This keeps
-    // the IPC queue draining and the daemon/selftest timers advancing.
+    // loop from a timer thread. One second is enough for the IPC queue and the
+    // daemon timer (minimum interval is 5 s), and keeps idle wakeups low (P-14).
     std::thread::spawn({
         let proxy = proxy.clone();
         move || loop {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(1000));
             if proxy.send_event(LoopEvent::Tick).is_err() {
                 break;
             }
         }
     });
 
-    // System tray: closing the window hides into it, so the guard keeps
-    // running. Only the tray menu's Quit really exits.
-
     // Local HTTP API so an agent (or a script) can drive and inspect the app
     // without touching the GUI.
-    api::start(Arc::clone(&state), Arc::clone(&logger), api_port);
+    if api::start(Arc::clone(&state), Arc::clone(&logger), api_port).is_none() {
+        logger.info("api: not started (no loopback port available)");
+    }
 
     // The tray callbacks only set flags; turn them into loop events from a
     // timer thread so they reach the main thread. The menu itself is shown on
@@ -135,7 +130,7 @@ pub fn run(cfg: Config, logger: Arc<Logger>, selftest: bool, api_port: u16) {
     std::thread::spawn({
         let proxy = proxy.clone();
         move || loop {
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(300));
             if tray::take_menu_click() {
                 // A click opens the menu; only an explicit "Quit" really exits.
                 if proxy.send_event(LoopEvent::ShowMenu).is_err() {
@@ -149,17 +144,32 @@ pub fn run(cfg: Config, logger: Arc<Logger>, selftest: bool, api_port: u16) {
         .with_inner_size(tao::dpi::LogicalSize::new(1180.0, 780.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(880.0, 560.0))
         .with_resizable(true);
-    let window = builder
-        .with_window_icon(app_icon())
-        .build(&event_loop)
-        .expect("create window");
+    let window = match builder.with_window_icon(app_icon()).build(&event_loop) {
+        Ok(w) => w,
+        Err(e) => {
+            let msg = format!("Cannot create the main window: {e}");
+            logger.info(&msg);
+            tray::error_box(&msg);
+            return;
+        }
+    };
 
-    let webview = WebViewBuilder::new()
+    let webview = match WebViewBuilder::new()
         .with_html(build_html())
         .with_background_color((16, 20, 26, 255))
         .with_ipc_handler(ipc::make_handler(Arc::clone(&state), Arc::clone(&logger)))
         .build(&window)
-        .expect("create webview");
+    {
+        Ok(w) => w,
+        Err(e) => {
+            let msg = format!(
+                "Cannot create the WebView2 view: {e}\n\nInstall the Microsoft Edge WebView2 Runtime and try again."
+            );
+            logger.info(&msg);
+            tray::error_box(&msg);
+            return;
+        }
+    };
 
     event_loop.run(move |event, _target, control_flow| {
         match event {
@@ -171,12 +181,12 @@ pub fn run(cfg: Config, logger: Arc<Logger>, selftest: bool, api_port: u16) {
             } => {
                 // A synchronous MessageBoxW here would block the main thread
                 // that also pumps the WebView2 window, so the window shows
-                // \"not responding\" while the dialog is up. Show it on a helper
+                // "not responding" while the dialog is up. Show it on a helper
                 // thread instead and route the answer back through the proxy.
                 if CLOSE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
                     // A dialog is already up; ignore the extra close request.
                 } else {
-                    let lang = state.config.lock().unwrap().language.clone();
+                    let lang = util::lock(&state.config).language.clone();
                     let owner = window.hwnd();
                     let proxy = proxy.clone();
                     std::thread::spawn(move || {
@@ -186,7 +196,6 @@ pub fn run(cfg: Config, logger: Arc<Logger>, selftest: bool, api_port: u16) {
                     });
                 }
             }
-
 
             // The close-button dialog answered; either really quit or hide.
             Event::UserEvent(LoopEvent::CloseResult(quit)) => {
@@ -204,7 +213,7 @@ pub fn run(cfg: Config, logger: Arc<Logger>, selftest: bool, api_port: u16) {
             // runs its own modal loop that keeps pumping the main window, so
             // the UI stays responsive (it does not disable the owner).
             Event::UserEvent(LoopEvent::ShowMenu) => {
-                let lang = state.config.lock().unwrap().language.clone();
+                let lang = util::lock(&state.config).language.clone();
                 match tray::show_menu(&lang) {
                     tray::MENU_QUIT => {
                         logger.info("quit from the tray menu");
@@ -219,8 +228,6 @@ pub fn run(cfg: Config, logger: Arc<Logger>, selftest: bool, api_port: u16) {
                 }
             }
 
-            // Right click on the tray icon is the only real exit.
-            
             Event::NewEvents(_) | Event::UserEvent(LoopEvent::Tick) => {
                 // Shell_NotifyIcon needs a running message pump, so register the
                 // tray icon from inside the loop rather than before it starts.
@@ -235,12 +242,28 @@ pub fn run(cfg: Config, logger: Arc<Logger>, selftest: bool, api_port: u16) {
                     &ui_ready,
                 );
                 if state.tick_due() {
-                    let cfg = state.config.lock().unwrap().clone();
-                    let report = crate::cycle::run_cycle(&cfg, &logger, false, None);
-                    *state.last_report.lock().unwrap() = Some(report.clone());
                     state.mark_tick();
-                    let s = serde_json::to_string(&report).unwrap_or_default();
-                    state.push_js(format!("window.__CG && window.__CG.onTick({s});"));
+                    // Run the round off the UI thread so scanning/trimming
+                    // never freezes the window (P-10). The cycle lock keeps it
+                    // serialized with IPC scan/trim (P-16).
+                    let cfg = util::lock(&state.config).clone();
+                    let state_bg = Arc::clone(&state);
+                    let logger_bg = Arc::clone(&logger);
+                    std::thread::spawn(move || {
+                        if let Some(_guard) = util::try_lock(&state_bg.cycle_lock) {
+                            let report = crate::cycle::run_cycle(
+                                &cfg,
+                                &logger_bg,
+                                cfg.allow_foreground,
+                                None,
+                            );
+                            *util::lock(&state_bg.last_report) = Some(report.clone());
+                            let s = serde_json::to_string(&report).unwrap_or_default();
+                            state_bg.push_js(format!("window.__CG && window.__CG.onTick({s});"));
+                        } else {
+                            logger_bg.info("daemon: previous round still running; skipped");
+                        }
+                    });
                 }
             }
 
@@ -271,14 +294,20 @@ fn wake(
         return;
     }
 
-    if let Some(raw) = state.selftest.lock().unwrap().take() {
-        let ok = raw.contains("\"ok\":true");
+    if let Some(raw) = util::lock(&state.selftest).take() {
+        let ok = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
         eprintln!("selftest: {raw}");
+        // Remove the tray icon before exiting so no ghost icon is left (P-27).
+        crate::tray::hide();
         std::process::exit(if ok { 0 } else { 1 });
     }
     if *selftest_sent {
         if started.elapsed() > Duration::from_secs(25) {
             eprintln!("selftest: timed out waiting for the verdict");
+            crate::tray::hide();
             std::process::exit(1);
         }
         return;
@@ -292,9 +321,8 @@ fn wake(
     };
     if ui_ready.load(Ordering::Relaxed) || give_up_waiting {
         *selftest_sent = true;
-        let _ = webview.evaluate_script(
-            "window.__CG && window.__CG.selftest && window.__CG.selftest();",
-        );
+        let _ = webview
+            .evaluate_script("window.__CG && window.__CG.selftest && window.__CG.selftest();");
     } else {
         if probed.is_none() {
             *probed = Some(Instant::now());
@@ -304,7 +332,11 @@ fn wake(
             {
                 let flag = Arc::clone(ui_ready);
                 move |out: String| {
-                    if out.contains("true") {
+                    let ready = serde_json::from_str::<serde_json::Value>(&out)
+                        .ok()
+                        .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
+                        .unwrap_or(false);
+                    if ready {
                         flag.store(true, Ordering::Relaxed);
                     }
                 }

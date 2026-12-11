@@ -1,5 +1,7 @@
 # Rust build output
 /target/
+/target-lld/
+/target-local/
 
 # Runtime files (written next to the exe)
 config.json

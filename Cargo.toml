@@ -1,6 +1,6 @@
 [package]
 name = "chromium-mem-guard"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Lower the working-set memory of idle Chromium-based browser processes"
 license = "MIT"

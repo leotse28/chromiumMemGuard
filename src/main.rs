@@ -11,6 +11,7 @@ mod gui;
 mod ipc;
 mod logger;
 mod tray;
+mod util;
 
 use clap::Parser;
 use std::sync::Arc;
@@ -90,9 +91,15 @@ fn main() {
         cfg.dry_run = true;
         logger.info("dry-run override -> true");
     }
-    if args.status && !args.once {
+    // --status is read-only in every combination, including --status --once
+    // (P-05).
+    if args.status {
         cfg.dry_run = true;
         logger.info("status mode -> dry-run (read-only)");
+    }
+    if args.allow_foreground {
+        cfg.allow_foreground = true;
+        logger.info("allow-foreground override -> true");
     }
     if let Some(secs) = args.interval {
         cfg.interval_secs = secs;
@@ -113,9 +120,10 @@ fn main() {
         cfg.dry_run
     ));
 
-    let console_mode = args.cli || args.once || args.status || args.dry_run || args.allow_foreground
-        || args.interval.is_some()
-        || args.target.is_some();
+    // `--allow-foreground`, `--interval`, and `--target` are modifiers: on
+    // their own they should still open the UI. Headless mode is explicit via
+    // --cli, --once, --status, or --dry-run.
+    let console_mode = args.cli || args.once || args.status || args.dry_run;
 
     if args.selftest || (!console_mode && !args.cli) {
         // In --selftest mode the process exits by itself once the page reports.
@@ -123,7 +131,12 @@ fn main() {
         return;
     }
 
-    run_cli(&cfg, &logger, args.once || args.status, args.allow_foreground);
+    run_cli(
+        &cfg,
+        &logger,
+        args.once || args.status,
+        cfg.allow_foreground,
+    );
     logger.info("ChromiumMemGuard exiting");
 }
 
@@ -154,7 +167,7 @@ fn attach_console() {
     }
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFFFFFF;
     const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5; // -11
-    const STD_ERROR_HANDLE: u32 = 0xFFFFFFF4;  // -12
+    const STD_ERROR_HANDLE: u32 = 0xFFFFFFF4; // -12
     unsafe {
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             return; // no parent console (e.g. double-clicked) -> stay windowless

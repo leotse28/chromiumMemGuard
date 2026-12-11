@@ -1,0 +1,6 @@
+[toolchain]
+# Pin the MSVC host toolchain so "cargo build --release" produces the same
+# single self-contained exe on any machine, regardless of the default host.
+# (The earlier GNU/MinGW target needed a separate WebView2Loader.dll and
+# MinGW binutils; MSVC links WebView2Loader statically.)
+channel = "stable-x86_64-pc-windows-msvc"

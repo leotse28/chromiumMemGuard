@@ -10,17 +10,19 @@
 // on the main thread, so those callbacks arrive there; they only set flags,
 // which a timer thread turns into loop events.
 
+use crate::util;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Left-click flag, set by the callback, cleared by [`take_left_click`].
 /// Any-click flag: set by the callback, cleared by [`take_menu_click`].
 /// A click on the tray icon opens the menu; it never quits on its own.
 static MENU_CLICK: AtomicU8 = AtomicU8::new(0);
-/// Guarded so the icon is registered only once.
-static INIT: Once = Once::new();
 /// The hidden window that owns the notification icon.
 static TRAY_HWND: Mutex<isize> = Mutex::new(0);
+/// Throttles retries when Explorer is not ready yet or Shell_NotifyIcon fails.
+static LAST_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 /// The main window, used as the owner of the tray context menu.
 static MAIN_HWND: Mutex<isize> = Mutex::new(0);
 
@@ -45,12 +47,8 @@ extern "system" {
     fn DestroyWindow(hwnd: isize) -> i32;
     fn GetModuleHandleW(lpfilename: *const u16) -> isize;
     fn GetLastError() -> u32;
-    fn MessageBoxW(
-        hwnd: isize,
-        lpctext: *const u16,
-        lpcaption: *const u16,
-        utype: u32,
-    ) -> i32;
+    fn SetLastError(dw_err_code: u32);
+    fn MessageBoxW(hwnd: isize, lpctext: *const u16, lpcaption: *const u16, utype: u32) -> i32;
     fn CreateIcon(
         hinstance: isize,
         nwidth: i32,
@@ -73,7 +71,7 @@ extern "system" {
         prc: *const std::ffi::c_void,
     ) -> i32;
     fn DestroyMenu(hmenu: isize) -> i32;
-    fn GetCursorPos(lp: *mut POINT) -> i32;
+    fn GetCursorPos(lp: *mut Point) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
 }
@@ -110,13 +108,13 @@ const MF_STRING: u32 = 0x0000;
 pub const MENU_SHOW: i32 = 1;
 pub const MENU_QUIT: i32 = 2;
 
-
 #[repr(C)]
-struct POINT {
+struct Point {
     x: i32,
     y: i32,
 }
 
+#[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 struct NOTIFYICONDATAW {
     cb_size: u32,
@@ -126,7 +124,6 @@ struct NOTIFYICONDATAW {
     ucallback_message: u32,
     hicon: isize,
     sz_tip: [u16; 128],
-    _pad: [u32; 7],
 }
 
 /// Read-and-clear the tray-menu flag.
@@ -138,8 +135,8 @@ pub fn take_menu_click() -> bool {
 /// user dismissed it. Called from the timer thread so the main thread keeps
 /// pumping (TrackPopupMenu runs its own modal loop).
 pub fn show_menu(lang: &str) -> i32 {
-    let tray_hwnd = *TRAY_HWND.lock().unwrap();
-    let owner = *MAIN_HWND.lock().unwrap();
+    let tray_hwnd = *util::lock(&TRAY_HWND);
+    let owner = *util::lock(&MAIN_HWND);
     if tray_hwnd == 0 || owner == 0 {
         return 0;
     }
@@ -155,7 +152,7 @@ pub fn show_menu(lang: &str) -> i32 {
         }
         AppendMenuW(menu, MF_STRING, MENU_SHOW as usize, show_txt.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit_txt.as_ptr());
-        let mut pt = POINT { x: 0, y: 0 };
+        let mut pt = Point { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         // The menu must be owned by a foreground window so it dismisses when
         SetForegroundWindow(owner);
@@ -181,69 +178,90 @@ pub fn show_menu(lang: &str) -> i32 {
 /// Uses a message-only window with the system "Static" class, so no window
 /// class has to be registered (RegisterClassW is finicky here).
 pub fn show_once(main_hwnd: isize) {
-    INIT.call_once(|| {
-        unsafe {
-            let hinst = GetModuleHandleW(std::ptr::null());
-            let title = wide("ChromiumMemGuardTray");
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                wide("Static").as_ptr(),
-                title.as_ptr(),
-                0, 0, 0, 0, 0,
-                HWND_MESSAGE,
-                0,
-                hinst,
-                std::ptr::null_mut(),
-            );
-            if hwnd == 0 {
-                eprintln!("tray: CreateWindowExW failed, error={}", GetLastError());
+    if *util::lock(&TRAY_HWND) != 0 {
+        return;
+    }
+    {
+        let mut last = util::lock(&LAST_ATTEMPT);
+        if let Some(t) = *last {
+            if t.elapsed() < Duration::from_secs(5) {
                 return;
             }
-            // The system \"Static\" class has its own window proc, so subclass
-            // the window to route the tray callback message to window_proc.
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as isize);
-            *TRAY_HWND.lock().unwrap() = hwnd;
-            *MAIN_HWND.lock().unwrap() = main_hwnd;
-            // Use the window's real icon so the tray shows exactly the same
-            // picture as the program. tao set it via WM_SETICON(ICON_SMALL),
-            // so WM_GETICON returns that exact HICON (owned by the window,
-            // which lives for the whole process).
-            let icon = SendMessageW(main_hwnd, WM_GETICON, ICON_SMALL, 0);
-            let icon = if icon != 0 {
-                icon
-            } else {
-                // Fallback (should not normally happen): build in memory.
-                let (xor_mask, and_mask) = build_icon();
-                let _ = GetLastError(); // flush any stale error code
-                let c = CreateIcon(hinst, 32, 32, 1, 32, xor_mask.as_ptr(), and_mask.as_ptr());
-                if c == 0 {
-                    eprintln!("tray: CreateIcon failed, error={}", GetLastError());
-                    return;
-                }
-                c
-            };
-            let mut nid = empty_nid();
-            nid.hwnd = hwnd;
-            nid.uid = 1;
-            nid.uflags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            nid.ucallback_message = CALLBACK_MSG;
-            nid.hicon = icon;
-            let tipw = wide("ChromiumMemGuard - running in tray");
-            let n = tipw.len().min(127);
-            nid.sz_tip[..n].copy_from_slice(&tipw[..n]);
-            if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
-                eprintln!("tray: Shell_NotifyIcon failed, error={}", GetLastError());
-                let _ = DestroyWindow(hwnd);
-                *TRAY_HWND.lock().unwrap() = 0;
-            } else {
-                eprintln!("tray: icon registered");
-            }
         }
-    });
+        *last = Some(Instant::now());
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let title = wide("ChromiumMemGuardTray");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            wide("Static").as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            0,
+            hinst,
+            std::ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            eprintln!("tray: CreateWindowExW failed, error={}", GetLastError());
+            return;
+        }
+        // The system "Static" class has its own window proc, so subclass
+        // the window to route the tray callback message to window_proc.
+        SetLastError(0);
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as isize);
+        if prev == 0 && GetLastError() != 0 {
+            eprintln!("tray: SetWindowLongPtrW failed, error={}", GetLastError());
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
+        *util::lock(&MAIN_HWND) = main_hwnd;
+        // Use the window's real icon so the tray shows exactly the same
+        // picture as the program. tao set it via WM_SETICON(ICON_SMALL),
+        // so WM_GETICON returns that exact HICON (owned by the window,
+        // which lives for the whole process).
+        let icon = SendMessageW(main_hwnd, WM_GETICON, ICON_SMALL, 0);
+        let icon = if icon != 0 {
+            icon
+        } else {
+            // Fallback (should not normally happen): build in memory.
+            let (xor_mask, and_mask) = build_icon();
+            let _ = GetLastError(); // flush any stale error code
+            let c = CreateIcon(hinst, 32, 32, 1, 32, xor_mask.as_ptr(), and_mask.as_ptr());
+            if c == 0 {
+                eprintln!("tray: CreateIcon failed, error={}", GetLastError());
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+            c
+        };
+        let mut nid = empty_nid();
+        nid.hwnd = hwnd;
+        nid.uid = 1;
+        nid.uflags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.ucallback_message = CALLBACK_MSG;
+        nid.hicon = icon;
+        let tipw = wide("ChromiumMemGuard - running in tray");
+        let n = tipw.len().min(127);
+        nid.sz_tip[..n].copy_from_slice(&tipw[..n]);
+        if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+            eprintln!("tray: Shell_NotifyIcon failed, error={}", GetLastError());
+            let _ = DestroyWindow(hwnd);
+            *util::lock(&TRAY_HWND) = 0;
+        } else {
+            *util::lock(&TRAY_HWND) = hwnd;
+            eprintln!("tray: icon registered");
+        }
+    }
 }
 /// Remove the notification icon. Called on exit.
 pub fn hide() {
-    let hwnd = *TRAY_HWND.lock().unwrap();
+    let hwnd = *util::lock(&TRAY_HWND);
     if hwnd == 0 {
         return;
     }
@@ -254,10 +272,10 @@ pub fn hide() {
         Shell_NotifyIconW(NIM_DELETE, &mut nid);
         let _ = DestroyWindow(hwnd);
     }
-    *TRAY_HWND.lock().unwrap() = 0;
+    *util::lock(&TRAY_HWND) = 0;
 }
 
-/// A zeroed notification-icon descriptor.
+/// A zeroed notification-icon descriptor (V1 layout: 296 bytes on x64).
 fn empty_nid() -> NOTIFYICONDATAW {
     NOTIFYICONDATAW {
         cb_size: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -267,7 +285,6 @@ fn empty_nid() -> NOTIFYICONDATAW {
         ucallback_message: 0,
         hicon: 0,
         sz_tip: [0u16; 128],
-        _pad: [0u32; 7],
     }
 }
 
@@ -277,8 +294,10 @@ extern "system" fn window_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isi
         let ev = lparam as u32;
         // Any click on the tray icon opens the menu with "Show window" and
         // "Quit". It never quits on its own, so a stray click is harmless.
-        if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK
-            || ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU
+        if ev == WM_LBUTTONUP
+            || ev == WM_LBUTTONDBLCLK
+            || ev == WM_RBUTTONUP
+            || ev == WM_CONTEXTMENU
         {
             MENU_CLICK.store(1, Ordering::Relaxed);
         }
@@ -302,7 +321,24 @@ pub fn confirm_quit(lang: &str, owner: isize) -> bool {
         wide("Quit ChromiumMemGuard?\n\nNo = keep running in the tray.")
     };
     let caption = wide("ChromiumMemGuard");
-    unsafe { MessageBoxW(owner, text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+    unsafe {
+        MessageBoxW(
+            owner,
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    }
+}
+
+/// Show a blocking error dialog. Used when the window or WebView cannot be
+/// created, so a GUI-subsystem launch does not fail silently (P-19).
+pub fn error_box(text: &str) {
+    let msg = wide(text);
+    let caption = wide("ChromiumMemGuard");
+    unsafe {
+        MessageBoxW(0, msg.as_ptr(), caption.as_ptr(), 0x00000010); // MB_ICONERROR
+    }
 }
 /// Build the tray icon: the same 32x32 image as the window icon, converted
 /// to the BGRA bottom-up layout that CreateIcon expects for 32bpp.
@@ -326,4 +362,19 @@ fn build_icon() -> (Vec<u8>, Vec<u8>) {
     // in the XOR mask handle transparency for a 32bpp icon.
     let and_mask = vec![0u8; s * 4];
     (xor_mask, and_mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_data_uses_v1_size() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<NOTIFYICONDATAW>(), 296);
+        assert_eq!(
+            empty_nid().cb_size as usize,
+            std::mem::size_of::<NOTIFYICONDATAW>()
+        );
+    }
 }
